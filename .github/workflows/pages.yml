@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Playwright 1.61.1's WebKit crashes on navigation on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       # configure-pages reads the existing Pages site metadata.
