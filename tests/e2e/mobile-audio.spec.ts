@@ -1,11 +1,14 @@
 import { expect, test } from "@playwright/test";
 
+type MobileAudioTestWindow = Window & {
+  __mobileCaptureContext?: AudioContext;
+  __mobileCaptureOscillator?: OscillatorNode;
+  __mobileGain?: GainNode;
+  __mobileMic?: MediaStreamTrack;
+};
+
 async function installSyntheticMic(page: import("@playwright/test").Page) {
   return page.evaluate(async () => {
-    type MobileAudioTestWindow = Window & {
-      __mobileCaptureContext?: AudioContext;
-      __mobileCaptureOscillator?: OscillatorNode;
-    };
     const testWindow = window as MobileAudioTestWindow;
     // Use the platform's native graph rate. Mobile Bluetooth routes can be
     // 16–24 kHz; forcing a desktop rate would test a conversion the app must
@@ -16,25 +19,35 @@ async function installSyntheticMic(page: import("@playwright/test").Page) {
     const oscillator = context.createOscillator();
     const gain = context.createGain();
     oscillator.frequency.value = 440;
-    gain.gain.value = 0.2;
+    gain.gain.value = 0;
     oscillator.connect(gain).connect(destination);
     oscillator.start();
     testWindow.__mobileCaptureContext = context;
     testWindow.__mobileCaptureOscillator = oscillator;
+    testWindow.__mobileGain = gain;
     Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
       configurable: true,
-      value: async () => destination.stream,
+      value: async () => {
+        const stream = destination.stream.clone();
+        testWindow.__mobileMic = stream.getAudioTracks()[0];
+        return stream;
+      },
     });
     return context.sampleRate;
   });
 }
 
-async function readRecordingHeader(
-  page: import("@playwright/test").Page,
-): Promise<{ dataBytes: number; sampleRate: number } | null> {
+interface SavedRecording {
+  audioKey: string;
+  dataBytes: number;
+  sampleRate: number;
+  audibleFrames: number;
+}
+
+async function readRecording(page: import("@playwright/test").Page) {
   return page.evaluate(
     () =>
-      new Promise<{ dataBytes: number; sampleRate: number } | null>(
+      new Promise<SavedRecording | null>(
         (resolve, reject) => {
           const open = indexedDB.open("cypher", 2);
           open.onerror = () => reject(open.error);
@@ -68,6 +81,7 @@ async function readRecordingHeader(
                   resolve(null);
                   return;
                 }
+                const audioKey = track.audioKey;
                 const audio = db
                   .transaction("audio", "readonly")
                   .objectStore("audio")
@@ -81,7 +95,14 @@ async function readRecordingHeader(
                     return;
                   }
                   const view = new DataView(stored);
+                  const frameBytes = view.getUint16(32, true);
+                  let audibleFrames = 0;
+                  for (let i = 44; frameBytes && i < stored.byteLength; i += frameBytes) {
+                    if (Math.abs(view.getInt16(i, true)) > 500) audibleFrames++;
+                  }
                   resolve({
+                    audioKey,
+                    audibleFrames,
                     dataBytes: view.getUint32(40, true),
                     sampleRate: view.getUint32(24, true),
                   });
@@ -101,7 +122,7 @@ async function ensureFirstAudioTrackArmed(
   if ((await arm.getAttribute("aria-pressed")) !== "true") await arm.click();
 }
 
-test("mobile PWA shell records and persists native-rate audio", async ({
+test("mobile PWA records native-rate audio across an app switch", async ({
   page,
 }) => {
   await page.goto("/");
@@ -156,22 +177,49 @@ test("mobile PWA shell records and persists native-rate audio", async ({
   await expect(page.getByRole("dialog", { name: /Recording/ })).toBeVisible({
     timeout: 15_000,
   });
-  await page.waitForTimeout(800);
+  // Only send a tone during the simulated app switch. A running timer or
+  // a WAV containing just the foreground portions must not pass this test.
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    const mic = window as MobileAudioTestWindow;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    mic.__mobileGain!.gain.value = 0.2;
+  });
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => {
+    const mic = window as MobileAudioTestWindow;
+    mic.__mobileGain!.gain.value = 0;
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("dialog", { name: /Recording/ })).toBeVisible();
+  await page.evaluate(() =>
+    (window as MobileAudioTestWindow).__mobileMic!.dispatchEvent(new Event("mute")),
+  );
+  await expect(page.getByText(/Audio input interrupted/)).toBeVisible();
+  await page.evaluate(() =>
+    (window as MobileAudioTestWindow).__mobileMic!.dispatchEvent(new Event("unmute")),
+  );
+  await expect(page.getByText(/Audio input resumed/)).toBeVisible();
   await page.getByRole("button", { name: "Stop Now", exact: true }).click();
   await expect(page.getByRole("dialog", { name: /Recording/ })).toHaveCount(0, {
     timeout: 20_000,
   });
 
   await expect
-    .poll(() => readRecordingHeader(page), { timeout: 15_000 })
+    .poll(() => readRecording(page), { timeout: 15_000 })
     .not.toBeNull();
-  const recording = await readRecordingHeader(page);
+  const recording = await readRecording(page);
   expect(recording?.sampleRate).toBe(nativeRate);
-  expect(recording?.dataBytes ?? 0).toBeGreaterThan(1_000);
+  expect(recording?.audibleFrames ?? 0).toBeGreaterThan(nativeRate * 0.4);
 
-  // iOS and Android can background an installed web app without a reliable
-  // beforeunload. pagehide must finalize the take instead of abandoning the
-  // microphone stream or leaving the recording shield stuck on return.
+  // Unlike a visibility change, pagehide signals navigation away.
   await ensureFirstAudioTrackArmed(page);
   await page.getByRole("button", { name: "Play and record" }).click();
   await expect(page.getByRole("dialog", { name: /Recording/ })).toBeVisible({
@@ -182,17 +230,12 @@ test("mobile PWA shell records and persists native-rate audio", async ({
   await expect(page.getByRole("dialog", { name: /Recording/ })).toHaveCount(0, {
     timeout: 20_000,
   });
-  await expect
-    .poll(async () => (await readRecordingHeader(page))?.dataBytes ?? 0, {
-      timeout: 15_000,
-    })
-    .toBeGreaterThan(1_000);
+  const nextTake = await readRecording(page);
+  expect(nextTake?.audioKey).not.toBe(recording?.audioKey);
+  expect(nextTake?.dataBytes ?? 0).toBeGreaterThan(1_000);
 
   await page.evaluate(async () => {
-    const testWindow = window as Window & {
-      __mobileCaptureContext?: AudioContext;
-      __mobileCaptureOscillator?: OscillatorNode;
-    };
+    const testWindow = window as MobileAudioTestWindow;
     testWindow.__mobileCaptureOscillator?.stop();
     await testWindow.__mobileCaptureContext?.close();
   });

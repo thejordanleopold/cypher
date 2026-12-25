@@ -60,10 +60,23 @@ Follow the prompts. You'll get a permanent `https://*.vercel.app` URL. Re-deploy
 
 - **First run:** start the demo, enable pattern recording on the Drum Kit, then tap **▶ Play**. Play stays disabled for a truly silent project, but an armed sampler with a loaded pad can roll before its first event. iOS Safari requires a real user gesture before audio starts, so this also verifies audio unlock.
 - **Recording:** pick a mic with the mic picker, hit transport **●**, talk, hit **●** again. The waveform should turn green afterward and you should hear the recording when you tap **▶**.
-- **Background:** background the tab during a recording — it should auto-stop and save what was captured up to that point. Returning to the foreground should leave the audio context working.
+- **Background recording** — Wait for the recording screen, switch to another app, speak a distinct phrase, then return to Cypher and tap **Stop Now**. Play back the take and listen for the phrase. Repeat with the installed web app and the browser tab.
 - **Bluetooth:** with AirPods connected, recording typically falls back to the phone's built-in mic (iOS limitation, not the app's). Wired headphones or a USB mic work as expected.
 - **PWA install:** Safari → Share → "Add to Home Screen". The icon should be the green-bars Cypher logo. Launching from the home screen runs in standalone mode.
 - **Storage:** open the menu (☰) — you should see a green "X MB" bar at the bottom. Recording for a while and reloading the page should show your tracks restored.
+
+### Switching apps during a take
+
+Cypher keeps active microphone tracks and backing playback running when you
+switch apps or tabs. Playback alone pauses, and leaving during setup or a
+count-in cancels the pending take. Keep Cypher open. Navigating away or
+reloading triggers an attempt to finish the recording.
+
+Background capture depends on the browser and operating system. Locking the
+screen, taking a call, or opening another app that uses the microphone can
+interrupt it. Cypher tries to resume the audio graph on return and warns about
+detected interruptions. Audio missed during a suspension cannot be recovered.
+If the system closes Cypher, the unsaved take may be lost.
 
 ## Architecture
 

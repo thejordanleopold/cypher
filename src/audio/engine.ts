@@ -352,7 +352,10 @@ class AudioEngine {
     // category often demotes the session to a voice profile (16 kHz,
     // earpiece route) the moment the page touches anything mic-adjacent.
     this.syncAudioSessionType();
-    if (this.nativeCtx.state === "suspended") {
+    if (
+      this.nativeCtx.state === "suspended" ||
+      this.nativeCtx.state === "interrupted"
+    ) {
       const resumeAttempt = this.nativeCtx.resume().catch(() => {
         // Will retry on the next call (likely from a user gesture).
       });
@@ -1431,7 +1434,14 @@ class AudioEngine {
     session.expectedStop = true;
     if (session.capture.kind === "pcm") {
       session.capture.node.port.postMessage({ type: "stop" });
-      await session.capture.stopped;
+      // A suspended rendering thread may never acknowledge Stop. Allow the
+      // last chunk to flush, then salvage the chunks already in the worker.
+      const timeout = setTimeout(session.capture.resolveStopped, 2_000);
+      try {
+        await session.capture.stopped;
+      } finally {
+        clearTimeout(timeout);
+      }
       return;
     }
     if (session.capture.recorder.state !== "inactive") {
@@ -1680,6 +1690,35 @@ class AudioEngine {
 
   isMultiRecording() {
     return this.multiRecording.size > 0;
+  }
+
+  // A temporary mic mute or suspended graph can recover in the same take.
+  // Keep these separate from terminal errors that finalize the recording.
+  watchRecordingInput(onChange: (interrupted: boolean) => void) {
+    const sessions = this.recording
+      ? [this.recording]
+      : [...this.multiRecording.values()];
+    const inputs = sessions.flatMap((session) => session.stream.getAudioTracks());
+    const ctx = this.context();
+    const usesPcm = sessions.some((session) => session.capture.kind === "pcm");
+    const update = () => {
+      const muted = inputs.some((input) => input.muted);
+      onChange(muted || (usesPcm && ctx.state !== "running"));
+    };
+    const mute = () => onChange(true);
+    for (const input of inputs) {
+      input.addEventListener("mute", mute);
+      input.addEventListener("unmute", update);
+    }
+    ctx.addEventListener("statechange", update);
+    update();
+    return () => {
+      for (const input of inputs) {
+        input.removeEventListener("mute", mute);
+        input.removeEventListener("unmute", update);
+      }
+      ctx.removeEventListener("statechange", update);
+    };
   }
 
   getRecordingAnalyser(trackId: TrackId): AnalyserNode | null {

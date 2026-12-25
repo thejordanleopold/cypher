@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getEngine } from "@/audio/engine";
 import { useCypher } from "@/state/store";
 import { LevelMeter } from "@/components/LevelMeter";
 
@@ -122,6 +123,14 @@ export function RecordingShield() {
     const startedAt = performance.now();
     let stopped = false;
     let raf = 0;
+    // Switching apps can swallow pointerup/keyup and pause the animation.
+    // Do not count time away toward the three-second hold.
+    const cancelHold = () => {
+      if (!document.hidden) return;
+      cancelAnimationFrame(raf);
+      setHolding(false);
+      setProgress(0);
+    };
     const tick = () => {
       const p = Math.min(1, (performance.now() - startedAt) / HOLD_MS);
       setProgress(p);
@@ -133,7 +142,11 @@ export function RecordingShield() {
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    document.addEventListener("visibilitychange", cancelHold);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("visibilitychange", cancelHold);
+    };
   }, [holding, stopActiveRecording]);
 
   const release = () => {
@@ -202,6 +215,7 @@ export function RecordingShield() {
             <LevelMeter trackId={meterTrackId} />
           </div>
         )}
+        {!isFinalizingRecording && <RecordingInputStatus />}
       </div>
 
       <div className="flex flex-col items-center gap-5 mt-auto pt-8 shrink-0">
@@ -228,6 +242,31 @@ export function RecordingShield() {
         </button>
       </div>
     </div>
+  );
+}
+
+function RecordingInputStatus() {
+  const [status, setStatus] = useState<"live" | "interrupted" | "resumed">("live");
+  useEffect(() => {
+    return getEngine().watchRecordingInput((interrupted) => {
+      setStatus((previous) => {
+        if (interrupted) return "interrupted";
+        return previous === "live" ? "live" : "resumed";
+      });
+    });
+  }, []);
+
+  return (
+    <p
+      role="status"
+      className={`text-center text-xs max-w-[18rem] leading-relaxed ${status === "live" ? "text-neutral-400" : "text-amber-300"}`}
+    >
+      {status === "live"
+        ? "Recording continues when you switch apps if your device allows it."
+        : status === "interrupted"
+          ? "Audio input interrupted. Check microphone access before continuing."
+          : "Audio input resumed. Your take may have a gap."}
+    </p>
   );
 }
 

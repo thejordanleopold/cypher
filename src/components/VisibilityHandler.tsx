@@ -4,47 +4,34 @@ import { useEffect } from "react";
 import { useCypher } from "@/state/store";
 import { getEngine } from "@/audio/engine";
 
-/**
- * Handles tab/app visibility transitions on mobile:
- *  - When hidden: stop any active recording (iOS suspends mic anyway,
- *    leaving the engine in a half-broken state) and pause playback.
- *  - When visible again: ensure the AudioContext is resumed so the next
- *    user action doesn't fall on a deaf graph.
- */
 export function VisibilityHandler() {
   useEffect(() => {
-    if (typeof document === "undefined") return;
-
-    const stopForBackground = async () => {
-      const state = useCypher.getState();
-      if (state.isStartingRecording) state.stop();
-      if (state.isMultiRecording) await state.stopArmedRecording();
-      if (state.recordingTrackId) await state.stopRecording();
-      const current = useCypher.getState();
-      if (current.isPlaying) current.pause();
-    };
-
-    const onVisibility = async () => {
-      if (document.visibilityState === "hidden") {
-        await stopForBackground();
-      } else {
-        // Returning to foreground — resume the AudioContext if iOS suspended it.
-        try {
-          await getEngine().start();
-        } catch {
-          // ignore — first user gesture will retry.
-        }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        // Retry a suspended audio graph without reopening the microphone.
+        void getEngine().start().catch(() => {});
+        return;
       }
+
+      const state = useCypher.getState();
+      // An app switch is not a navigation. Leave both capture and its
+      // backing transport running, but never start a new take while hidden.
+      if (state.isMultiRecording || state.recordingTrackId !== null) return;
+      if (state.isStartingRecording) state.stop();
+      else if (state.isPlaying) state.pause();
     };
-    // pagehide can precede visibilitychange, with visibilityState still
-    // reporting "visible". It is always a background/teardown signal and
-    // must never take the foreground resume branch.
+
+    // Navigation (including entry into the back/forward cache) can freeze
+    // the document. Finalize even if visibilitychange has already fired.
     const onPageHide = () => {
-      void stopForBackground();
+      const state = useCypher.getState();
+      if (state.isMultiRecording) void state.stopArmedRecording();
+      else if (state.recordingTrackId !== null) void state.stopRecording();
+      else if (state.isStartingRecording) state.stop();
+      else if (state.isPlaying) state.pause();
     };
 
     document.addEventListener("visibilitychange", onVisibility);
-    // pagehide fires on iOS when navigating away or switching apps.
     window.addEventListener("pagehide", onPageHide);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);

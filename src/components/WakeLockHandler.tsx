@@ -3,67 +3,44 @@
 import { useEffect } from "react";
 import { useCypher } from "@/state/store";
 
-/**
- * Holds a screen Wake Lock while any recording or playback is active so the
- * phone doesn't auto-sleep mid-take. Best-effort: if the OS suspends the tab
- * (iOS background, manual lock), the lock is released and recording stops.
- */
+/** Prevent auto-sleep in the foreground. Hidden pages lose their screen lock. */
 export function WakeLockHandler() {
-  const isRecording = useCypher(
+  const wantLock = useCypher(
     (s) =>
       s.isMultiRecording ||
       s.recordingTrackId !== null ||
-      s.isFinalizingRecording,
+      s.isFinalizingRecording ||
+      s.isPlaying,
   );
-  const isPlaying = useCypher((s) => s.isPlaying);
-  const wantLock = isRecording || isPlaying;
 
   useEffect(() => {
-    if (!wantLock) return;
-    if (typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
+    if (!wantLock || !("wakeLock" in navigator)) return;
 
     let sentinel: WakeLockSentinel | null = null;
     let cancelled = false;
+    let pending = false;
 
     const acquire = async () => {
+      if (document.hidden || pending || (sentinel && !sentinel.released)) return;
+      pending = true;
       try {
         const lock = await navigator.wakeLock.request("screen");
-        if (cancelled) {
-          await lock.release();
-          return;
-        }
-        sentinel = lock;
-        // Re-acquire on visibility change (browsers auto-release when tab is hidden).
-        const reacquire = async () => {
-          const state = useCypher.getState();
-          if (
-            document.visibilityState === "visible" &&
-            (state.isMultiRecording ||
-              state.recordingTrackId !== null ||
-              state.isFinalizingRecording ||
-              state.isPlaying)
-          ) {
-            try {
-              sentinel = await navigator.wakeLock.request("screen");
-            } catch {
-              // ignore
-            }
-          }
-        };
-        document.addEventListener("visibilitychange", reacquire);
-        lock.addEventListener("release", () => {
-          document.removeEventListener("visibilitychange", reacquire);
-        });
+        if (cancelled || document.hidden) await lock.release();
+        else sentinel = lock;
       } catch {
-        // User may have denied, or device doesn't support — silently degrade.
+        // Screen locks are optional and may be denied in power-saving mode.
+      } finally {
+        pending = false;
       }
     };
 
-    acquire();
+    void acquire();
+    // Keep listening after automatic release so returning mid-take restores it.
+    document.addEventListener("visibilitychange", acquire);
     return () => {
       cancelled = true;
-      sentinel?.release().catch(() => {});
-      sentinel = null;
+      document.removeEventListener("visibilitychange", acquire);
+      void sentinel?.release().catch(() => {});
     };
   }, [wantLock]);
 
